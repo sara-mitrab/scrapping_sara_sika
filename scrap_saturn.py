@@ -1,433 +1,157 @@
 import time
+import os
 import random
-import re
-from datetime import datetime
-
-import pandas as pd
-from selenium import webdriver
+from urllib.parse import quote
+import undetected_chromedriver as uc
 from selenium.webdriver.common.by import By
-from selenium.webdriver.common.keys import Keys
-from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
+from openpyxl import Workbook
 
+# =================================================================
+# 1) CONFIGURATION DU NAVIGATEUR (Le "Camouflage")
+# =================================================================
+options = uc.ChromeOptions()
+# Empêche Chrome de demander à enregistrer les mots de passe (évite les popups)
+options.add_argument('--password-store=basic')
+# Indispensable pour éviter certains crashs sur Mac/Linux
+options.add_argument('--no-sandbox')
+# Désactive le blocage des fenêtres surgissantes
+options.add_argument('--disable-popup-blocking')
+# USER-AGENT : On fait croire au site qu'on est un humain sur un Mac standard
+options.add_argument('--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36')
 
-# =========================
-# CONFIG
-# =========================
-BASE_URL = "https://www.saturn.de"
-START_URL = "https://www.saturn.de/de"  # page d'accueil
+try:
+    # On initialise le driver sur la version 144 de ton Chrome
+    driver = uc.Chrome(version_main=144, options=options)
+    # On définit un temps limite pour charger la page (30s) pour éviter que le script ne gèle
+    driver.set_page_load_timeout(30)
+    driver.maximize_window()
+except Exception as e:
+    print(f"Erreur de lancement : {e}")
+    exit()
 
-# Mets ici TA liste (celle que tu as dans ton Excel)
-SEARCH_QUERIES = [
-    "iphone 16 256gb",
-    "iphone 16 128gb",
-    "iphone 16 plus 512gb",
-    "iphone 16 plus 256gb",
-    "iphone 16 plus 128gb",
-    "iphone 16 pro 1tb",
-    "iphone 16 pro 512gb",
-]
-
-MAX_PRODUCTS_PER_QUERY = 12        # limite pour éviter de trop déclencher l'anti-bot
-SCROLL_ROUNDS = 10                 # nombre de scrolls sur page résultats
-TYPING_DELAY_RANGE = (0.06, 0.14)  # frappe "humaine"
-SMALL_WAIT_RANGE = (0.5, 1.2)
-PAGELOAD_WAIT = 12                 # secondes max
-OUTFILE = "/Users/saramitrab/Desktop/saturn.xlsx"
-
-
-# =========================
-# UTILITAIRES
-# =========================
-def human_sleep(a=0.5, b=1.2):
-    time.sleep(random.uniform(a, b))
-
-
-def slow_type(element, text):
-    for ch in text:
-        element.send_keys(ch)
-        time.sleep(random.uniform(*TYPING_DELAY_RANGE))
-
-
-def is_blocked_page(driver):
+def wait_and_accept_cookies():
     """
-    Détecte :
-    - Cloudflare/captcha
-    - page d'erreur Saturn "Ups! Etwas ist schiefgelaufen!"
-    - pages sans résultats mais avec concat chelou dans la recherche
+    Logique : Saturn utilise un 'Shadow DOM' pour ses cookies. 
+    On injecte du JavaScript directement dans le navigateur pour cliquer 
+    sur le bouton, car Selenium standard ne peut pas 'voir' à l'intérieur du Shadow DOM.
     """
-    src = driver.page_source.lower()
-    title = (driver.title or "").lower()
-    url = (driver.current_url or "").lower()
-
-    # Captcha / Cloudflare
-    if "cloudflare" in src or "captcha" in src or "verification" in src:
-        return True, "captcha/cloudflare"
-
-    # Page erreur Saturn
-    if "ups! etwas ist schiefgelaufen" in src or "etwas ist schiefgelaufen" in src:
-        return True, "page erreur saturn"
-
-    # Pages bloquées / anti bot parfois
-    if "access denied" in title or "forbidden" in title:
-        return True, "access denied"
-
-    # URL bizarre / pas nécessaire, mais utile
-    if "search.html" in url and "query=" in url and ("%20" in url or "iphone" in url):
-        # ça peut être normal, donc on ne bloque pas ici
+    try:
+        # Pause aléatoire pour ne pas cliquer instantanément comme un robot
+        time.sleep(random.uniform(4, 6)) 
+        js_click = """
+        const root = document.querySelector('#usercentrics-root');
+        if (root && root.shadowRoot) {
+            const btn = root.shadowRoot.querySelector('button[data-testid="uc-accept-all-button"]');
+            if (btn) btn.click();
+        }
+        """
+        driver.execute_script(js_click)
+        print("Logique Cookie : Accepté via injection JS.")
+        time.sleep(1)
+    except:
         pass
 
-    return False, ""
+# =================================================================
+# 2) PRÉPARATION DU FICHIER EXCEL
+# =================================================================
+wb = Workbook()
+ws = wb.active
+ws.append(["Recherche", "Nom du Produit", "Prix Neuf", "Prix Reconditionné", "Lien"])
 
+recherches = ["iphone 16 128gb", "iphone 16 pro 256gb", "iphone 15 128gb"]
 
-def wait_user_to_solve_block(driver, reason):
-    print(f"\n⚠️ BLOQUÉ ({reason}).")
-    print("➡️ Dans la fenêtre Chrome automatisée :")
-    print("   - si tu vois un CAPTCHA / verification : fais-le")
-    print("   - si tu vois une page 'Ups! ...' : refresh (Cmd+R) ou attends 10-20s")
-    input("✅ Quand c'est bon, reviens au terminal et appuie sur Entrée pour continuer...")
+# =================================================================
+# 3) BOUCLE PRINCIPALE DE SCRAPING
+# =================================================================
+try:
+    for recherche in recherches:
+        # Sécurité : Si tu as fermé la fenêtre manuellement, on arrête proprement
+        if not driver or not driver.window_handles:
+            break
 
-
-def safe_get_text(driver, selectors):
-    """
-    Essaie plusieurs sélecteurs (CSS ou XPATH).
-    selectors = [("css", "...."), ("xpath", "...."), ...]
-    """
-    for how, sel in selectors:
+        print(f"\n--- Analyse de la recherche : {recherche} ---")
+        # quote() permet de transformer les espaces en codes URL (ex: %20)
+        url = f"https://www.saturn.de/de/search.html?query={quote(recherche)}"
+        
         try:
-            if how == "css":
-                el = driver.find_element(By.CSS_SELECTOR, sel)
-            else:
-                el = driver.find_element(By.XPATH, sel)
-            txt = (el.text or "").strip()
-            if txt:
-                return txt
-        except Exception:
-            continue
-    return ""
-
-
-def normalize_price(text):
-    """
-    Ex: "1.099,00 €" -> "1099.00"
-    """
-    if not text:
-        return ""
-    t = text.replace("\u00a0", " ").strip()
-    # garde chiffres + séparateurs
-    m = re.findall(r"[\d\.,]+", t)
-    if not m:
-        return ""
-    raw = m[0]
-    # format allemand: 1.099,00 -> 1099.00
-    raw = raw.replace(".", "").replace(",", ".")
-    return raw
-
-
-# =========================
-# SELENIUM SETUP
-# =========================
-def make_driver():
-    chrome_options = Options()
-    # Important : laisse en visible (pas headless), sinon blocage quasi assuré
-    chrome_options.add_argument("--start-maximized")
-    chrome_options.add_argument("--disable-blink-features=AutomationControlled")
-    chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
-    chrome_options.add_experimental_option("useAutomationExtension", False)
-
-    driver = webdriver.Chrome(options=chrome_options)
-    driver.set_page_load_timeout(PAGELOAD_WAIT)
-    return driver
-
-
-# =========================
-# ETAPES NAVIGATION
-# =========================
-def accept_cookies_if_present(driver):
-    """
-    Selon les sessions, Saturn affiche un popup cookies.
-    On tente quelques boutons typiques.
-    """
-    candidates = [
-        ("xpath", "//button[contains(., 'Akzeptieren')]"),
-        ("xpath", "//button[contains(., 'Alle akzeptieren')]"),
-        ("xpath", "//button[contains(., 'Tout accepter')]"),
-        ("xpath", "//button[contains(., 'Accepter')]"),
-        ("xpath", "//button[contains(., 'OK')]"),
-    ]
-    for how, sel in candidates:
-        try:
-            if how == "xpath":
-                btn = WebDriverWait(driver, 3).until(EC.element_to_be_clickable((By.XPATH, sel)))
-            else:
-                btn = WebDriverWait(driver, 3).until(EC.element_to_be_clickable((By.CSS_SELECTOR, sel)))
-            btn.click()
-            human_sleep(0.6, 1.2)
-            return
-        except Exception:
-            continue
-
-
-def get_search_input(driver):
-    """
-    Tu as montré dans DevTools : input id="search-form"
-    Mais parfois Saturn change le DOM => on met des fallbacks.
-    """
-    selectors = [
-        (By.CSS_SELECTOR, "input#search-form"),
-        (By.CSS_SELECTOR, "input[id='search-form']"),
-        (By.CSS_SELECTOR, "div[data-test='mms-searchbox'] input"),
-        (By.XPATH, "//input[@id='search-form']"),
-        (By.XPATH, "//input[contains(@id,'search') and (@role='combobox' or @type='text')]"),
-    ]
-    last_err = None
-    for by, sel in selectors:
-        try:
-            el = WebDriverWait(driver, 10).until(EC.presence_of_element_located((by, sel)))
-            WebDriverWait(driver, 10).until(EC.element_to_be_clickable((by, sel)))
-            return el
+            driver.get(url)
+            wait_and_accept_cookies()
+            
+            # ATTENTE DYNAMIQUE : On attend max 20s que l'article apparaisse dans le code
+            WebDriverWait(driver, 20).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, "article[data-test='mms-product-card']"))
+            )
         except Exception as e:
-            last_err = e
-    raise last_err
-
-
-def clear_search_bar(driver, search_input):
-    """
-    Le problème que tu as : la recherche s'accumule.
-    => On fait :
-    - click
-    - Ctrl+A + Backspace
-    - si bouton X visible, on clique aussi
-    """
-    search_input.click()
-    human_sleep(*SMALL_WAIT_RANGE)
-
-    # Ctrl+A (sur Mac, Selenium marche souvent avec CONTROL)
-    search_input.send_keys(Keys.CONTROL, "a")
-    human_sleep(0.05, 0.12)
-    search_input.send_keys(Keys.BACKSPACE)
-    human_sleep(0.2, 0.5)
-
-    # Bouton X (clear) - basé sur ton screenshot: span.sc-... (variable)
-    # On utilise un xpath robuste : bouton qui contient un svg "x" / aria-label "clear" etc.
-    x_candidates = [
-        ("xpath", "//form[contains(@data-test,'search-form')]//button[contains(@aria-label,'clear') or contains(@aria-label,'löschen') or contains(@aria-label,'clear')]"),
-        ("xpath", "//div[@data-test='mms-searchbox']//button"),
-        ("xpath", "//div[@data-test='mms-searchbox']//*[name()='svg']/ancestor::button[1]"),
-        ("xpath", "//div[@data-test='mms-searchbox']//*[name()='svg']/ancestor::*[self::button or self::span][1]"),
-    ]
-    for how, sel in x_candidates:
-        try:
-            btn = driver.find_element(By.XPATH, sel)
-            if btn.is_displayed():
-                btn.click()
-                human_sleep(0.2, 0.6)
-                break
-        except Exception:
+            print(f"Saut de la recherche (Page longue à charger ou vide).")
             continue
 
-    # Re-nettoyage pour être sûr
-    search_input.click()
-    search_input.send_keys(Keys.CONTROL, "a")
-    search_input.send_keys(Keys.BACKSPACE)
-    human_sleep(0.2, 0.6)
+        # SCROLL HUMAIN : On descend par petits coups aléatoires
+        # Cela déclenche le 'Lazy Loading' (le site affiche les prix quand on passe devant)
+        for _ in range(5):
+            driver.execute_script(f"window.scrollBy(0, {random.randint(600, 900)});")
+            time.sleep(random.uniform(1, 2))
 
+        # On récupère tous les blocs 'article' trouvés sur la page
+        articles = driver.find_elements(By.CSS_SELECTOR, "article[data-test='mms-product-card']")
+        print(f"Extraction des données pour {len(articles)} produits...")
 
-def submit_search(driver, search_input, query):
-    clear_search_bar(driver, search_input)
-    slow_type(search_input, query)
-    human_sleep(0.2, 0.6)
-    search_input.send_keys(Keys.ENTER)
-    human_sleep(1.0, 1.8)
-
-
-def collect_product_links_from_results(driver, limit=12):
-    """
-    Récupère des liens produits depuis la page de recherche.
-    On scroll pour charger plus.
-    On prend des <a href="/de/product/..."> ou similaires.
-    """
-    links = []
-    seen = set()
-
-    # On laisse la page se poser
-    human_sleep(1.2, 2.2)
-
-    for _ in range(SCROLL_ROUNDS):
-        blocked, reason = is_blocked_page(driver)
-        if blocked:
-            wait_user_to_solve_block(driver, reason)
-
-        # collecte de liens
-        anchors = driver.find_elements(By.XPATH, "//a[contains(@href, '/de/product/')]")
-        for a in anchors:
+        for art in articles:
             try:
-                href = a.get_attribute("href")
-                if href and href.startswith("http") and href not in seen:
-                    seen.add(href)
-                    links.append(href)
-                    if len(links) >= limit:
-                        return links
-            except Exception:
-                continue
+                # LOGIQUE SCROLL : On centre chaque article pour forcer l'affichage de son prix
+                # behavior: 'smooth' imite un mouvement de souris humain
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center', behavior: 'smooth'});", art)
+                time.sleep(0.3)
 
-        # scroll down
-        driver.execute_script("window.scrollBy(0, 900);")
-        human_sleep(0.8, 1.5)
+                # --- Récupération du Nom ---
+                nom = art.find_element(By.CSS_SELECTOR, "[data-test='product-title']").text.strip()
 
-    return links[:limit]
-
-
-def scrape_product_page(driver, product_url):
-    """
-    Ouvre la page produit dans le même onglet et scrape :
-    - nom
-    - prix
-    - vendeur (si présent, sinon Saturn)
-    """
-    driver.get(product_url)
-    human_sleep(1.0, 1.8)
-
-    blocked, reason = is_blocked_page(driver)
-    if blocked:
-        wait_user_to_solve_block(driver, reason)
-        driver.get(product_url)
-        human_sleep(1.0, 1.8)
-
-    name = safe_get_text(driver, [
-        ("css", "h1"),
-        ("xpath", "//h1"),
-    ])
-
-    price_txt = safe_get_text(driver, [
-        # Plusieurs patterns possibles selon Saturn
-        ("css", "meta[itemprop='price']"),
-        ("xpath", "//meta[@itemprop='price']"),
-        ("xpath", "//*[contains(@class,'price') and contains(., '€')]"),
-        ("xpath", "//span[contains(., '€') and (contains(@class,'price') or contains(@data-test,'price'))]"),
-    ])
-
-    # meta price => c'est dans "content"
-    if price_txt == "":
-        try:
-            meta_price = driver.find_element(By.CSS_SELECTOR, "meta[itemprop='price']")
-            price_txt = meta_price.get_attribute("content") or ""
-        except Exception:
-            pass
-
-    price_norm = normalize_price(price_txt)
-
-    seller = safe_get_text(driver, [
-        ("xpath", "//*[contains(.,'Verkäufer') or contains(.,'Sold by') or contains(.,'Vendeur')]/following::*[1]"),
-        ("xpath", "//*[contains(@data-test,'seller') or contains(@class,'seller')]"),
-    ])
-    if not seller:
-        seller = "Saturn"  # fallback
-
-    return {
-        "product_url": product_url,
-        "name": name,
-        "price_raw": price_txt,
-        "price": price_norm,
-        "seller": seller
-    }
-
-
-# =========================
-# MAIN
-# =========================
-def main():
-    driver = make_driver()
-    rows = []
-
-    try:
-        driver.get(START_URL)
-        human_sleep(1.2, 2.0)
-
-        blocked, reason = is_blocked_page(driver)
-        if blocked:
-            wait_user_to_solve_block(driver, reason)
-
-        accept_cookies_if_present(driver)
-
-        # On récupère la barre de recherche UNE fois (même onglet)
-        search_input = get_search_input(driver)
-
-        for i, query in enumerate(SEARCH_QUERIES, start=1):
-            print(f"\nRecherche : {query}")
-
-            blocked, reason = is_blocked_page(driver)
-            if blocked:
-                wait_user_to_solve_block(driver, reason)
-
-            # Re-trouver le champ (parfois DOM refresh)
-            try:
-                search_input = get_search_input(driver)
-            except Exception:
-                driver.get(START_URL)
-                human_sleep(1.0, 1.8)
-                accept_cookies_if_present(driver)
-                search_input = get_search_input(driver)
-
-            submit_search(driver, search_input, query)
-
-            blocked, reason = is_blocked_page(driver)
-            if blocked:
-                wait_user_to_solve_block(driver, reason)
-
-            # Petit check "aucun résultat" (si Saturn le montre)
-            page_src = driver.page_source.lower()
-            if "aucun résultat" in page_src or "keine ergebnisse" in page_src:
-                print("→ Aucun résultat (ou page filtrée). On tente quand même de récupérer les cartes similaires.")
-                # on continue quand même, parfois il y a des produits "similaires"
-
-            links = collect_product_links_from_results(driver, limit=MAX_PRODUCTS_PER_QUERY)
-
-            if not links:
-                print("→ Aucun lien produit détecté (probablement page bloquée ou structure différente).")
-            else:
-                print(f"→ {len(links)} produits détectés, scraping des pages produit...")
-
-            for idx, url in enumerate(links, start=1):
+                # --- Récupération du Prix Neuf ---
+                prix_neuf = "N/A"
                 try:
-                    data = scrape_product_page(driver, url)
-                    data["query"] = query
-                    data["rank"] = idx
-                    data["scraped_at"] = datetime.now().isoformat(timespec="seconds")
-                    rows.append(data)
-                    print(f"  - OK #{idx}: {data.get('price_raw','')} | {data.get('seller','')}")
-                except Exception as e:
-                    print(f"  - ERREUR #{idx}: {url} | {e}")
-
-                # retour page résultats sans ouvrir de nouvel onglet :
-                # on revient en arrière plutôt que driver.get(search...) (plus stable)
-                try:
-                    driver.back()
-                    human_sleep(0.8, 1.4)
-                except Exception:
+                    # On utilise la classe spécifique 'dJKnju' que tu as trouvée
+                    p_el = art.find_element(By.CSS_SELECTOR, "span[class*='dJKnju'], [data-test='branded-price-whole-value']")
+                    prix_neuf = p_el.text.strip().replace('\xa0', ' ')
+                except:
                     pass
 
-            # Pause anti-bot toutes les 2 recherches
-            if i % 2 == 0:
-                pause = random.randint(45, 80)
-                print(f"\nPause humaine {pause}s (anti-bot)...")
-                time.sleep(pause)
+                # --- Récupération du Prix Reconditionné ---
+                prix_refurb = "N/A"
+                try:
+                    # On cherche le bloc avec l'icône durable/sustainable
+                    refurb_el = art.find_element(By.CSS_SELECTOR, "[class*='sustainable']")
+                    txt = refurb_el.text.lower()
+                    if "ab" in txt:
+                        # On coupe le texte pour ne garder que le montant après 'ab'
+                        prix_refurb = txt.split("ab")[-1].strip().split(' ')[0] + " €"
+                except:
+                    pass
 
-        # Export Excel (même si rows vide, on écrit au moins les colonnes)
-        df = pd.DataFrame(rows, columns=[
-            "query", "rank", "name", "price_raw", "price", "seller", "product_url", "scraped_at"
-        ])
-        df.to_excel(OUTFILE, index=False)
+                # --- Récupération du Lien ---
+                lien = art.find_element(By.CSS_SELECTOR, "a[data-test*='product-list-item-link']").get_attribute("href")
 
-        print(f"\nFichier créé : {OUTFILE}")
-        print(f"Lignes écrites : {len(df)}")
+                # Écriture dans la ligne Excel
+                ws.append([recherche, nom, prix_neuf, prix_refurb, lien])
+                
+            except:
+                # Si un produit est une publicité ou bug, on passe au suivant
+                continue
 
-    finally:
-        # Laisse ouvert si tu veux inspecter, sinon décommente:
-        # driver.quit()
+    # =================================================================
+    # 4) SAUVEGARDE FINALE
+    # =================================================================
+    # expanduser("~") trouve automatiquement le dossier utilisateur (Mac ou Windows)
+    path = os.path.join(os.path.expanduser("~"), "Desktop", "saturn_iphone_final.xlsx")
+    wb.save(path)
+    print(f"\n✅ TERMINÉ ! Le fichier a été créé ici : {path}")
+
+except Exception as e:
+    print(f"❌ Erreur critique : {e}")
+
+finally:
+    # On ferme tout proprement pour libérer la mémoire vive
+    try:
+        driver.quit()
+    except:
         pass
-
-
-if __name__ == "__main__":
-    main()
